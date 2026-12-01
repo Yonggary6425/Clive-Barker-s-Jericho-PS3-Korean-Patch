@@ -1,6 +1,6 @@
 // Clive Barker's Jericho (PS3, BLUS30063) Korean patcher.
 // Ships only the Korean translation, subtitles and patch values. Everything derived from the game
-// (untranslated text, font tables, re-encoded video) is generated on the user's PC from the user's own files.
+// (untranslated text, font tables, subtitled video) is generated on the user's PC from the user's own files.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -266,18 +266,18 @@ static class Core
         public void Frame(int i, out int vStart, out int end, out int start) { start = Off[i] & ~1; end = Off[i + 1] & ~1; int p = start; for (int t = 0; t < N; t++) p += 4 + (int)U(p); vStart = p; }
         public long VideoBytes() { long s = 0; for (int i = 0; i < Frames; i++) { int v, e, st; Frame(i, out v, out e, out st); s += e - v; } return s; }
     }
-    static void Remux(Bink o, Bink v, string path)
+    static Process Start(string exe, string args, string cwd, bool stdin, StringBuilder err)
     {
-        if (o.Frames != v.Frames || v.N != 0 || o.W != v.W || o.H != v.H) throw new Exception("영상 프레임 정보가 맞지 않습니다.");
-        int n = (int)o.N, F = (int)o.Frames, hl = 44 + 12 * n + 4 * (F + 1); uint pos = (uint)hl, maxF = 0; var offs = new uint[F + 1];
-        for (int i = 0; i < F; i++) { int ov, oe, os, vv, ve, vs; o.Frame(i, out ov, out oe, out os); v.Frame(i, out vv, out ve, out vs); uint len = (uint)((ov - os) + (ve - vv)); offs[i] = pos | (uint)(v.Off[i] & 1); pos += len; if (len > maxF) maxF = len; }
-        offs[F] = pos; var h = new byte[hl]; Array.Copy(o.B, 0, h, 0, 4); LE32(h, 4, pos - 8); LE32(h, 8, (uint)F); LE32(h, 12, maxF); LE32(h, 16, (uint)F); LE32(h, 20, o.W); LE32(h, 24, o.H); LE32(h, 28, o.FpsN); LE32(h, 32, o.FpsD); LE32(h, 36, v.VFlags); LE32(h, 40, (uint)n);
-        Array.Copy(o.B, 44, h, 44, 12 * n); for (int i = 0; i <= F; i++) LE32(h, 44 + 12 * n + i * 4, offs[i]);
-        using (var f = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
-        {
-            f.Write(h, 0, hl);
-            for (int i = 0; i < F; i++) { int ov, oe, os, vv, ve, vs; o.Frame(i, out ov, out oe, out os); v.Frame(i, out vv, out ve, out vs); f.Write(o.B, os, ov - os); f.Write(v.B, vv, ve - vv); }
-        }
+        var p = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = cwd, RedirectStandardError = true, RedirectStandardOutput = !stdin, RedirectStandardInput = stdin };
+        var x = Process.Start(p);
+        x.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (err) { if (err.Length < 2000) err.AppendLine(e.Data); } };
+        x.BeginErrorReadLine();
+        return x;
+    }
+    static bool ReadFull(Stream s, byte[] b)
+    {
+        int n = 0; while (n < b.Length) { int r = s.Read(b, n, b.Length - n); if (r <= 0) return false; n += r; }
+        return true;
     }
     static void Run(string exe, string args, string cwd)
     {
@@ -332,29 +332,65 @@ static class Core
         if (!File.Exists(bak)) File.Move(cur, bak); else File.Delete(cur);
         File.Move(nb, cur); Log("제작자 화면을 오프닝 앞에 넣었습니다.");
     }
-    public static void InstallVideo(string usr, string ffmpeg, string rad)
+    // Burns the Korean subtitles into a movie without re-encoding it. ffmpeg decodes the movie twice (as is, and with the
+    // subtitles drawn) and the sctkosub helper rewrites only the 8x8 blocks that differ as FILL/RAW blocks, copying every
+    // other bit, the audio tracks and the untouched frames from the original. The result keeps the original Bink revision
+    // (BIKi), which the game's 2007 Bink player needs; current RAD Video Tools builds write BIKk instead.
+    static void Burn(string src, string output, byte[] ass, string ffmpeg)
+    {
+        var orig = new Bink(src);
+        if (orig.B[0] != 'B' || orig.B[1] != 'I' || orig.B[2] != 'K' || orig.B[3] < 'f' || orig.B[3] > 'i') throw new Exception("지원하지 않는 Bink 형식입니다: " + Path.GetFileName(src));
+        int fsz = (int)(orig.W * orig.H * 3 / 2), n = (int)orig.Frames;
+        string tmp = Path.Combine(Path.GetTempPath(), "JerichoKO_" + Guid.NewGuid().ToString("N"));
+        long need = new FileInfo(src).Length * 3 + (64L << 20), free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(tmp))).AvailableFreeSpace;
+        if (free < need) throw new Exception("임시 폴더 드라이브 공간이 부족합니다 (" + (need >> 20) + "MB 필요).");
+        Directory.CreateDirectory(tmp);
+        Process a = null, b = null, h = null; var err = new StringBuilder();
+        try
+        {
+            File.WriteAllBytes(Path.Combine(tmp, "s.ass"), ass);
+            File.WriteAllBytes(Path.Combine(tmp, "sctkosub.exe"), Res("sctkosub.exe"));
+            File.Copy(src, Path.Combine(tmp, "in.bik"));
+            const string dec = "-v error -i in.bik -an -fps_mode passthrough ", raw = "-f rawvideo -pix_fmt yuv420p -";
+            a = Start(ffmpeg, dec + raw, tmp, false, err);
+            b = Start(ffmpeg, dec + "-vf subtitles=s.ass " + raw, tmp, false, err);
+            h = Start(Path.Combine(tmp, "sctkosub.exe"), "in.bik out.bik", tmp, true, err);
+            Stream sa = a.StandardOutput.BaseStream, sb = b.StandardOutput.BaseStream, sh = h.StandardInput.BaseStream;
+            var buf = new byte[fsz];
+            try
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (!ReadFull(sa, buf)) throw new Exception("프레임 수가 맞지 않습니다: " + i + " / " + n);
+                    sh.Write(buf, 0, fsz);
+                    if (!ReadFull(sb, buf)) throw new Exception("프레임 수가 맞지 않습니다: " + i + " / " + n);
+                    sh.Write(buf, 0, fsz);
+                }
+                sh.Close();
+            }
+            catch (Exception x) { Thread.Sleep(300); string e; lock (err) e = err.ToString().Trim(); throw new Exception("영상 자막 처리 실패: " + x.Message + (e.Length > 0 ? "\r\n" + e : "")); }
+            if (!h.WaitForExit(600000) || h.ExitCode != 0) { string e; lock (err) e = err.ToString().Trim(); throw new Exception("영상 자막 처리 실패 (" + (h.HasExited ? h.ExitCode.ToString() : "시간 초과") + ")" + (e.Length > 0 ? "\r\n" + e : "")); }
+            var res = Path.Combine(tmp, "out.bik"); var chk = new Bink(res);
+            if (chk.Frames != orig.Frames || chk.N != orig.N || chk.W != orig.W || chk.H != orig.H || chk.B[3] != orig.B[3]) throw new Exception("만들어진 영상의 정보가 원본과 다릅니다.");
+            for (int i = 0; i < chk.Frames; i++) if ((chk.Off[i] & ~1) > (chk.Off[i + 1] & ~1) || (chk.Off[i + 1] & ~1) > chk.B.Length) throw new Exception("만들어진 영상의 프레임 위치가 잘못되었습니다.");
+            File.Copy(res, output, true);
+        }
+        finally
+        {
+            foreach (var x in new[] { a, b, h }) if (x != null) { try { if (!x.HasExited) x.Kill(); } catch { } try { x.WaitForExit(5000); x.Dispose(); } catch { } }
+            try { Directory.Delete(tmp, true); } catch { }
+        }
+    }
+    public static void InstallVideo(string usr, string ffmpeg)
     {
         foreach (var v in new[] { new[] { "Intro", "intro_ko.ass" }, new[] { "Prologue", "prologue_ko.ass" } })
         {
             string dir = Path.Combine(usr, "Video"), cur = Path.Combine(dir, v[0] + ".bik"), bak = cur + ".orig", src = File.Exists(bak) ? bak : cur;
             if (!File.Exists(src)) throw new Exception("영상을 찾을 수 없습니다: " + src);
-            string tmp = Path.Combine(Path.GetTempPath(), "JerichoKO_" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(Path.Combine(tmp, "f"));
-            try
-            {
-                File.WriteAllBytes(Path.Combine(tmp, "s.ass"), Res(v[1]));
-                Log(v[0] + ": 자막 합성 중 (몇 분 걸립니다)...");
-                Run(ffmpeg, "-v error -y -i \"" + src + "\" -an -fps_mode passthrough -vf subtitles=s.ass -compression_level 1 f/f%04d.png", tmp);
-                var orig = new Bink(src); int cnt = Directory.GetFiles(Path.Combine(tmp, "f"), "f*.png").Length;
-                if (cnt != orig.Frames) throw new Exception("프레임 수가 맞지 않습니다: " + cnt);
-                long rate = (long)(orig.VideoBytes() * (double)orig.FpsN / orig.FpsD / orig.Frames);
-                Log(v[0] + ": Bink 인코딩 중...");
-                Run(rad, "Bink \"" + Path.Combine(tmp, "f", "f????.png") + "*1-" + cnt + "\" \"" + Path.Combine(tmp, "v.bik") + "\" /Bink1 /F29.97 /DataRate" + rate + " /NoSound /O /#", tmp);
-                if (!File.Exists(Path.Combine(tmp, "v.bik"))) throw new Exception("Bink 인코딩 결과가 없습니다.");
-                var nb = cur + ".new"; Remux(orig, new Bink(Path.Combine(tmp, "v.bik")), nb);
-                if (!File.Exists(bak)) File.Move(cur, bak); else File.Delete(cur);
-                File.Move(nb, cur); Log(v[0] + ": 완료");
-            }
-            finally { try { Directory.Delete(tmp, true); } catch { } }
+            Log(v[0] + ": 자막 입히는 중...");
+            var nb = cur + ".new"; Burn(src, nb, Res(v[1]), ffmpeg);
+            if (!File.Exists(bak)) File.Move(cur, bak); else File.Delete(cur);
+            File.Move(nb, cur); Log(v[0] + ": 완료");
         }
     }
     public static void PatchElf(string path)
@@ -582,13 +618,10 @@ class Iso : IDisposable
     public void Dispose() { f.Close(); }
 }
 
-// Fetches the two encoding tools from their official sites into a temp folder. Nothing from either tool ships in this patcher.
+// Fetches ffmpeg from its official site into a temp folder. Nothing from ffmpeg ships in this patcher.
 static class Tools
 {
     const string FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-    const string RadUrl = "https://www.radgametools.com/down/Bink/RADTools.7z";
-    const string RadPassword = "RAD"; // published on radgametools.com/bnkdown.htm
-
     static void Get(string url, string path)
     {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -632,248 +665,29 @@ static class Tools
         if (!FfmpegOk(exe)) throw new Exception("내려받은 ffmpeg에 자막 기능이 없습니다.");
         return exe;
     }
-    static string GetRad(string dir)
-    {
-        string arc = Path.Combine(dir, "RADTools.7z"), setup = Path.Combine(dir, "radtools.exe"), inst = Path.Combine(dir, "rad");
-        Core.Log("RAD Video Tools 내려받는 중 (radgametools.com, 약 1.2MB)...");
-        Get(RadUrl, arc);
-        File.WriteAllBytes(setup, SevenZip.ExtractSingle(File.ReadAllBytes(arc), RadPassword));
-        Trust.Require(setup, "Epic Games", "RAD Game Tools");
-        Directory.CreateDirectory(inst);
-        // RunAsInvoker: unpack into temp as the normal user, with no UAC prompt and no system-wide install
-        var p = new ProcessStartInfo(setup, "/S /D=" + inst) { UseShellExecute = false, CreateNoWindow = true }; p.EnvironmentVariables["__COMPAT_LAYER"] = "RunAsInvoker";
-        using (var x = Process.Start(p)) { if (!x.WaitForExit(180000)) { x.Kill(); throw new Exception("RAD Video Tools 압축 해제가 끝나지 않습니다."); } }
-        var rad = Path.Combine(inst, "radvideo64.exe");
-        if (!File.Exists(rad)) throw new Exception("radvideo64.exe를 찾을 수 없습니다.");
-        Trust.Require(rad, "Epic Games", "RAD Game Tools");
-        return rad;
-    }
-    // ffmpeg/rad: an existing tool path, or null to fetch that tool for the duration of the job
-    public static void With(string ffmpeg, string rad, Action<string, string> job)
+    // ffmpeg: an existing tool path, or null to fetch it for the duration of the job
+    public static void With(string ffmpeg, Action<string> job)
     {
         string tmp = null;
         try
         {
-            if (ffmpeg == null || rad == null)
+            if (ffmpeg == null)
             {
                 tmp = Path.Combine(Path.GetTempPath(), "JerichoKO_tools_" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(tmp);
-                try { if (ffmpeg == null) ffmpeg = GetFfmpeg(tmp); if (rad == null) rad = GetRad(tmp); }
+                try { ffmpeg = GetFfmpeg(tmp); }
                 catch (Exception x) { throw new Exception("도구 자동 다운로드 실패: " + x.Message + "\r\n각 공식 사이트에서 직접 받아 경로를 지정하면 계속할 수 있습니다."); }
             }
-            job(ffmpeg, rad);
+            job(ffmpeg);
         }
         finally { if (tmp != null) try { Directory.Delete(tmp, true); Core.Log("임시 도구 삭제 완료"); } catch { Core.Log("주의: 임시 폴더를 지우지 못했습니다: " + tmp); } }
     }
 }
 
-// Authenticode check via WinVerifyTrust, plus a publisher name match
-static class Trust
-{
-    [StructLayout(LayoutKind.Sequential)] struct FileInfo { public uint Size; public IntPtr Path, Handle, Subject; }
-    [StructLayout(LayoutKind.Sequential)] struct Data { public uint Size; public IntPtr Policy, Sip; public uint Ui, Revocation, Union; public IntPtr File; public uint State; public IntPtr StateData, Url; public uint Prov, Context; public IntPtr Settings; }
-    [DllImport("wintrust.dll", CharSet = CharSet.Unicode)] static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid action, ref Data data);
-    public static void Require(string path, params string[] publishers)
-    {
-        var p = Marshal.StringToHGlobalUni(path); var fi = new FileInfo { Size = (uint)Marshal.SizeOf(typeof(FileInfo)), Path = p };
-        var m = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo)));
-        try
-        {
-            Marshal.StructureToPtr(fi, m, false);
-            var d = new Data { Size = (uint)Marshal.SizeOf(typeof(Data)), Ui = 2, Union = 1, File = m };
-            if (WinVerifyTrust(IntPtr.Zero, new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"), ref d) != 0) throw new Exception(Path.GetFileName(path) + "의 디지털 서명이 유효하지 않습니다.");
-            string subject = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path).Subject;
-            if (!publishers.Any(subject.Contains)) throw new Exception(Path.GetFileName(path) + "의 서명자가 예상과 다릅니다: " + subject);
-        }
-        finally { Marshal.FreeHGlobal(p); Marshal.FreeHGlobal(m); }
-    }
-}
-
-// Reads a .7z holding one file through a chain of AES-256 / LZMA2 / BCJ-x86 coders.
-// Windows 10's tar.exe cannot read this, and no 7-Zip install can be assumed.
-static class SevenZip
-{
-    static long Num(byte[] b, ref int p)
-    {
-        int first = b[p++], mask = 0x80; long v = 0;
-        for (int i = 0; i < 8; i++) { if ((first & mask) == 0) return v + ((long)(first & (mask - 1)) << (8 * i)); v |= (long)b[p++] << (8 * i); mask >>= 1; }
-        return v;
-    }
-    static void Expect(byte[] b, ref int p, int v) { if (b[p++] != v) throw new Exception("지원하지 않는 7z 구조입니다."); }
-    class Coder { public string Id; public byte[] Props; public int OutSize; }
-    public static byte[] ExtractSingle(byte[] a, string password)
-    {
-        int p = 32 + (int)BitConverter.ToInt64(a, 12);
-        Expect(a, ref p, 1); Expect(a, ref p, 4); Expect(a, ref p, 6);
-        int dataStart = 32 + (int)Num(a, ref p); if (Num(a, ref p) != 1) throw new Exception("지원하지 않는 7z 구조입니다.");
-        Expect(a, ref p, 9); int packSize = (int)Num(a, ref p); Expect(a, ref p, 0);
-        Expect(a, ref p, 7); Expect(a, ref p, 11); if (Num(a, ref p) != 1) throw new Exception("지원하지 않는 7z 구조입니다."); Expect(a, ref p, 0);
-        int n = (int)Num(a, ref p); var coders = new Coder[n];
-        for (int i = 0; i < n; i++)
-        {
-            int flag = a[p++]; if ((flag & 0x10) != 0) throw new Exception("지원하지 않는 7z 구조입니다.");
-            var c = new Coder { Id = BitConverter.ToString(a, p, flag & 15).Replace("-", ""), Props = new byte[0] }; p += flag & 15;
-            if ((flag & 0x20) != 0) { int l = (int)Num(a, ref p); c.Props = new byte[l]; Array.Copy(a, p, c.Props, 0, l); p += l; }
-            coders[i] = c;
-        }
-        var nextOf = new int[n]; for (int i = 0; i < n; i++) nextOf[i] = -1; var bound = new bool[n];
-        for (int i = 0; i < n - 1; i++) { int inp = (int)Num(a, ref p), o = (int)Num(a, ref p); nextOf[o] = inp; bound[inp] = true; }
-        Expect(a, ref p, 12); foreach (var c in coders) c.OutSize = (int)Num(a, ref p);
-        var d = new byte[packSize]; Array.Copy(a, dataStart, d, 0, packSize);
-        for (int i = Array.IndexOf(bound, false); i >= 0; i = nextOf[i])
-        {
-            var c = coders[i];
-            if (c.Id == "06F10701") d = Aes(d, c.Props, password);
-            else if (c.Id == "21") d = Lzma2(d, c.OutSize);
-            else if (c.Id == "03030103") X86(d);
-            else throw new Exception("지원하지 않는 7z 압축 방식입니다: " + c.Id);
-            if (d.Length != c.OutSize) Array.Resize(ref d, c.OutSize);
-        }
-        return d;
-    }
-    static byte[] Aes(byte[] d, byte[] pr, string password)
-    {
-        int cycles = pr[0] & 0x3f, saltLen = ((pr[0] >> 7) & 1) + (pr[1] >> 4), ivLen = ((pr[0] >> 6) & 1) + (pr[1] & 15);
-        var iv = new byte[16]; Array.Copy(pr, 2 + saltLen, iv, 0, ivLen);
-        var seed = new byte[saltLen + password.Length * 2]; Array.Copy(pr, 2, seed, 0, saltLen); Encoding.Unicode.GetBytes(password).CopyTo(seed, saltLen);
-        var block = new byte[seed.Length + 8]; seed.CopyTo(block, 0); byte[] key;
-        using (var h = SHA256.Create())
-        {
-            for (long r = 0; r < 1L << cycles; r++) { BitConverter.GetBytes(r).CopyTo(block, seed.Length); h.TransformBlock(block, 0, block.Length, null, 0); }
-            h.TransformFinalBlock(new byte[0], 0, 0); key = h.Hash;
-        }
-        using (var a = System.Security.Cryptography.Aes.Create())
-        {
-            a.Mode = CipherMode.CBC; a.Padding = PaddingMode.None; a.Key = key; a.IV = iv;
-            using (var t = a.CreateDecryptor()) return t.TransformFinalBlock(d, 0, d.Length);
-        }
-    }
-    static void X86(byte[] b)
-    {
-        bool[] allowed = { true, true, true, false, true, false, false, false }; int[] bitNum = { 0, 1, 2, 2, 3, 3, 3, 3 };
-        uint mask = 0; int prev = -5, i = 0, limit = b.Length - 4;
-        Func<byte, bool> ms = x => x == 0 || x == 0xFF;
-        while (i < limit)
-        {
-            if (b[i] != 0xE8 && b[i] != 0xE9) { i++; continue; }
-            int off = i - prev; prev = i;
-            if (off > 5) mask = 0; else for (int k = 0; k < off; k++) { mask &= 0x77; mask <<= 1; }
-            byte top = b[i + 4];
-            if (ms(top) && allowed[(mask >> 1) & 7] && (mask >> 1) < 0x10)
-            {
-                uint src = (uint)top << 24 | (uint)b[i + 3] << 16 | (uint)b[i + 2] << 8 | b[i + 1], dest;
-                while (true)
-                {
-                    dest = src - (uint)(i + 5);
-                    if (mask == 0) break;
-                    int idx = bitNum[mask >> 1];
-                    if (!ms((byte)(dest >> (24 - idx * 8 - 8)))) break;
-                    src = dest ^ ((1u << (32 - idx * 8)) - 1);
-                }
-                b[i + 4] = (byte)~(((dest >> 24) & 1) - 1); b[i + 3] = (byte)(dest >> 16); b[i + 2] = (byte)(dest >> 8); b[i + 1] = (byte)dest;
-                i += 5; mask = 0;
-            }
-            else { i++; mask |= 1; if (ms(top)) mask |= 0x10; }
-        }
-    }
-
-    // ---------- LZMA2 ----------
-    const int IsRep = 192, RepG0 = 204, RepG1 = 216, RepG2 = 228, Rep0Long = 240, PosSlot = 432, Align = 688, PosDec = 704, LenA = 820, LenB = 1334, Lit = 1848;
-    static byte[] Lzma2(byte[] s, int size)
-    {
-        var d = new Lz { O = new byte[size], S = s }; int p = 0;
-        while (true)
-        {
-            int c = s[p++]; if (c == 0) break;
-            if (c < 0x80)
-            {
-                if (c > 2) throw new Exception("LZMA2 데이터 오류");
-                if (c == 1) d.DictStart = d.Op;
-                int n = (s[p] << 8 | s[p + 1]) + 1; p += 2; Array.Copy(s, p, d.O, d.Op, n); p += n; d.Op += n; continue;
-            }
-            int un = ((c & 0x1f) << 16) + (s[p] << 8) + s[p + 1] + 1, pack = (s[p + 2] << 8) + s[p + 3] + 1, reset = (c >> 5) & 3; p += 4;
-            if (reset == 3) d.DictStart = d.Op;
-            if (reset >= 2) d.SetProps(s[p++]);
-            if (reset >= 1) d.Reset();
-            d.Sp = p; d.Decode(d.Op + un); p += pack;
-        }
-        return d.O;
-    }
-    class Lz
-    {
-        public byte[] O, S; public int Op, Sp, DictStart;
-        int lc, lpMask, pbMask, st; uint range, code, r0, r1, r2, r3; ushort[] P;
-        public void SetProps(int b) { lc = b % 9; b /= 9; pbMask = (1 << (b / 5)) - 1; int lp = b % 5; lpMask = (1 << lp) - 1; P = new ushort[Lit + (0x300 << (lc + lp))]; }
-        public void Reset() { for (int i = 0; i < P.Length; i++) P[i] = 1024; st = 0; r0 = r1 = r2 = r3 = 0; }
-        void Norm() { if (range < (1u << 24)) { range <<= 8; code = (code << 8) | S[Sp++]; } }
-        int Bit(int i)
-        {
-            uint b = (range >> 11) * P[i]; int r;
-            if (code < b) { range = b; P[i] = (ushort)(P[i] + ((2048 - P[i]) >> 5)); r = 0; }
-            else { range -= b; code -= b; P[i] = (ushort)(P[i] - (P[i] >> 5)); r = 1; }
-            Norm(); return r;
-        }
-        int Tree(int b, int bits) { int m = 1; for (int i = 0; i < bits; i++) m = (m << 1) + Bit(b + m); return m - (1 << bits); }
-        int RevTree(int b, int bits) { int m = 1, sym = 0; for (int i = 0; i < bits; i++) { int x = Bit(b + m); m = (m << 1) + x; sym |= x << i; } return sym; }
-        uint Direct(int n) { uint v = 0; while (n-- > 0) { range >>= 1; code -= range; uint t = 0 - (code >> 31); code += range & t; v = (v << 1) + t + 1; Norm(); } return v; }
-        int Len(int b, int ps) { if (Bit(b) == 0) return Tree(b + 2 + ps * 8, 3); if (Bit(b + 1) == 0) return 8 + Tree(b + 130 + ps * 8, 3); return 16 + Tree(b + 258, 8); }
-        public void Decode(int end)
-        {
-            range = 0xFFFFFFFF; code = 0; Sp++; for (int i = 0; i < 4; i++) code = (code << 8) | S[Sp++];
-            while (Op < end)
-            {
-                int pos = Op - DictStart, ps = pos & pbMask;
-                if (Bit((st << 4) + ps) == 0)
-                {
-                    int prev = Op > DictStart ? O[Op - 1] : 0, lb = Lit + 0x300 * (((pos & lpMask) << lc) + (prev >> (8 - lc))), sym = 1;
-                    if (st >= 7)
-                    {
-                        int mb = O[Op - (int)r0 - 1];
-                        do { int mbit = (mb >> 7) & 1; mb <<= 1; int x = Bit(lb + ((1 + mbit) << 8) + sym); sym = (sym << 1) | x; if (mbit != x) break; } while (sym < 0x100);
-                    }
-                    while (sym < 0x100) sym = (sym << 1) | Bit(lb + sym);
-                    O[Op++] = (byte)sym; st = st < 4 ? 0 : st < 10 ? st - 3 : st - 6; continue;
-                }
-                int len;
-                if (Bit(IsRep + st) == 0)
-                {
-                    r3 = r2; r2 = r1; r1 = r0; len = Len(LenA, ps); st = st < 7 ? 7 : 10;
-                    int slot = Tree(PosSlot + (len < 4 ? len : 3) * 64, 6);
-                    if (slot < 4) r0 = (uint)slot;
-                    else
-                    {
-                        int n = (slot >> 1) - 1; uint dist = (uint)(2 | (slot & 1)) << n;
-                        if (slot < 14) dist += (uint)RevTree(PosDec + (int)dist - slot, n);
-                        else { dist += Direct(n - 4) << 4; dist += (uint)RevTree(Align, 4); }
-                        r0 = dist;
-                    }
-                }
-                else
-                {
-                    if (Bit(RepG0 + st) == 0)
-                    {
-                        if (Bit(Rep0Long + (st << 4) + ps) == 0) { st = st < 7 ? 9 : 11; O[Op] = O[Op - (int)r0 - 1]; Op++; continue; }
-                    }
-                    else
-                    {
-                        uint dist;
-                        if (Bit(RepG1 + st) == 0) dist = r1;
-                        else { if (Bit(RepG2 + st) == 0) dist = r2; else { dist = r3; r3 = r2; } r2 = r1; }
-                        r1 = r0; r0 = dist;
-                    }
-                    len = Len(LenB, ps); st = st < 7 ? 8 : 11;
-                }
-                len += 2; if (r0 >= Op - DictStart) throw new Exception("LZMA2 데이터 오류");
-                for (int i = 0; i < len; i++) { O[Op] = O[Op - (int)r0 - 1]; Op++; }
-            }
-        }
-    }
-}
-
 class MainForm : Form
 {
-    TextBox game = Box(), rp = Box(), eb = Box(), ff = Box(), rad = Box(), log = new TextBox();
+    TextBox game = Box(), rp = Box(), eb = Box(), ff = Box(), log = new TextBox();
     RadioButton pc = new RadioButton { Text = "PC (RPCS3)", Checked = true, AutoSize = true }, hw = new RadioButton { Text = "PS3 실기 (커스텀 펌웨어)", AutoSize = true };
-    CheckBox vid = new CheckBox { Text = "오프닝 영상에 한글 자막 넣기 (선택, 인터넷 필요, 10분 정도 소요)", AutoSize = true };
+    CheckBox vid = new CheckBox { Text = "오프닝 영상에 한글 자막 넣기 (선택, 인터넷 필요, 1~2분 정도 소요)", AutoSize = true };
     Button go = new Button { Text = "설치", Width = 110, Height = 32 }, undo = new Button { Text = "되돌리기", Width = 110, Height = 32 }, elf = new Button { Text = "복호화 EBOOT 패치...", Width = 170, Height = 32 };
     static TextBox Box() { return new TextBox { Width = 470 }; }
     int y = 14;
@@ -896,29 +710,29 @@ class MainForm : Form
         Row("RPCS3 폴더", rp, false, null);
         Row("재서명 EBOOT", eb, true, "재서명 EBOOT|*.BIN|모든 파일|*.*"); eb.Enabled = false;
         vid.Left = 135; vid.Top = y; Controls.Add(vid); y += 28;
-        Row("ffmpeg.exe", ff, true, "ffmpeg|ffmpeg.exe"); Row("radvideo64.exe", rad, true, "RAD Video Tools|radvideo64.exe");
-        Controls.Add(new Label { Text = "도구 경로를 비워 두면 공식 사이트에서 자동으로 받아 쓰고, 끝나면 지웁니다.", Left = 135, Top = y - 4, AutoSize = true }); y += 20;
+        Row("ffmpeg.exe", ff, true, "ffmpeg|ffmpeg.exe");
+        Controls.Add(new Label { Text = "비워 두면 공식 사이트(gyan.dev)에서 자동으로 받아 쓰고, 끝나면 지웁니다.", Left = 135, Top = y - 4, AutoSize = true }); y += 20;
         go.Left = 135; go.Top = y; undo.Left = 255; undo.Top = y; elf.Left = 375; elf.Top = y; Controls.AddRange(new Control[] { go, undo, elf }); y += 42;
         log.Multiline = true; log.ReadOnly = true; log.ScrollBars = ScrollBars.Vertical; log.Left = 12; log.Top = y; log.Width = 660; log.Height = 490 - y; Controls.Add(log);
         Core.Log = s => { if (IsDisposed) return; BeginInvoke((Action)(() => log.AppendText(s + "\r\n"))); };
         pc.CheckedChanged += (s, e) => { rp.Enabled = pc.Checked; eb.Enabled = !pc.Checked; };
         Func<string, string> onPath = n => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';').Select(d => { try { return Path.Combine(d.Trim(), n); } catch { return ""; } }).FirstOrDefault(File.Exists) ?? "";
-        ff.Text = onPath("ffmpeg.exe"); rad.Text = onPath("radvideo64.exe");
+        ff.Text = onPath("ffmpeg.exe");
         go.Click += (s, e) =>
         {
-            bool getFf = false, getRad = false;
+            bool getFf = false;
             if (vid.Checked)
             {
-                getFf = !Tools.FfmpegOk(ff.Text); getRad = !File.Exists(rad.Text);
-                if ((getFf || getRad) && MessageBox.Show(this, Consent(getFf, getRad), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) { Core.Log("취소했습니다. 도구 경로를 직접 지정하거나 영상 자막 체크를 해제해 주세요."); return; }
+                getFf = !Tools.FfmpegOk(ff.Text);
+                if (getFf && MessageBox.Show(this, Consent(), Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) { Core.Log("취소했습니다. 도구 경로를 직접 지정하거나 영상 자막 체크를 해제해 주세요."); return; }
             }
-            string ff0 = getFf ? null : ff.Text, rad0 = getRad ? null : rad.Text;
+            string ff0 = getFf ? null : ff.Text;
             if (Core.IsIso(game.Text))
             {
                 Job(() =>
                 {
                     if (pc.Checked) Core.InstallRpcs3(rp.Text); // first: it is instant and fails on a wrong folder before the long ISO build
-                    Action<string> video = null; if (vid.Checked) video = u => Tools.With(ff0, rad0, (f, r) => Core.InstallVideo(u, f, r));
+                    Action<string> video = null; if (vid.Checked) video = u => Tools.With(ff0, f => Core.InstallVideo(u, f));
                     string signed = !pc.Checked && eb.Text.Trim().Length > 0 ? eb.Text.Trim() : null;
                     Core.InstallIso(game.Text, video, signed);
                     Core.Log(pc.Checked ? "설치가 끝났습니다. RPCS3에서 위의 한글 ISO를 실행하세요." : signed != null ? "설치가 끝났습니다. 위의 한글 ISO를 PS3로 옮겨 webMAN 등으로 실행하세요." : "설치가 끝났습니다. 위의 한글 ISO를 PS3로 옮겨 webMAN 등으로 실행하세요. 글꼴 수정은 README를 참고하세요.");
@@ -926,18 +740,15 @@ class MainForm : Form
                 return;
             }
             if (hw.Checked && eb.Text.Trim().Length > 0) Core.Log("주의: 재서명 EBOOT 칸은 ISO로 설치할 때만 사용합니다. 폴더 설치에서는 USRDIR의 EBOOT.BIN을 직접 교체해 주세요.");
-            Job(() => { var u = Core.UsrDir(game.Text); Core.InstallText(u); if (pc.Checked) Core.InstallRpcs3(rp.Text); if (vid.Checked) Tools.With(ff0, rad0, (f, r) => Core.InstallVideo(u, f, r)); Core.AddSplash(u); Core.Log(pc.Checked ? "설치가 끝났습니다. RPCS3에서 원본 EBOOT.BIN으로 실행하세요." : "설치가 끝났습니다. 폴더를 PS3로 옮겨 webMAN 등으로 실행하세요. 글꼴 수정은 README를 참고하세요."); });
+            Job(() => { var u = Core.UsrDir(game.Text); Core.InstallText(u); if (pc.Checked) Core.InstallRpcs3(rp.Text); if (vid.Checked) Tools.With(ff0, f => Core.InstallVideo(u, f)); Core.AddSplash(u); Core.Log(pc.Checked ? "설치가 끝났습니다. RPCS3에서 원본 EBOOT.BIN으로 실행하세요." : "설치가 끝났습니다. 폴더를 PS3로 옮겨 webMAN 등으로 실행하세요. 글꼴 수정은 README를 참고하세요."); });
         };
         undo.Click += (s, e) => Job(() => Core.Uninstall(Core.IsIso(game.Text) ? null : Core.UsrDir(game.Text), rp.Text));
         elf.Click += (s, e) => { var d = new OpenFileDialog { Filter = "복호화 EBOOT (*.elf;*.bin)|*.elf;*.bin|모든 파일|*.*" }; if (d.ShowDialog() == DialogResult.OK) Job(() => Core.PatchElf(d.FileName)); };
     }
-    static string Consent(bool getFf, bool getRad)
+    static string Consent()
     {
-        var s = new StringBuilder("영상 자막을 만들려면 아래 무료 도구가 필요합니다.\r\n공식 사이트에서 받아 임시 폴더에서 사용하고, 작업이 끝나면 지웁니다.\r\n\r\n");
-        if (getFf) s.Append("• ffmpeg (gyan.dev, 약 115MB, GPL 라이선스)\r\n");
-        if (getRad) s.Append("• RAD Video Tools (radgametools.com, 약 1.2MB)\r\n");
-        if (getRad) s.Append("\r\nRAD Video Tools 사용권의 주요 제한:\r\n재배포 금지, 대여·재판매 금지, 수정·역공학 금지, 허가 없는 상업적 사용 금지\r\n");
-        return s.Append("\r\n위 내용에 동의하고 내려받을까요?").ToString();
+        return "영상 자막을 만들려면 무료 도구 ffmpeg가 필요합니다.\r\n"
+            + "공식 배포처(gyan.dev, 약 115MB, GPL 라이선스)에서 받아 임시 폴더에서 쓰고, 작업이 끝나면 지웁니다.\r\n\r\n내려받을까요?";
     }
     void Job(Action a)
     {
@@ -952,8 +763,8 @@ static class Program
     static int Main(string[] a)
     {
         if (a.Length == 0) { Application.EnableVisualStyles(); Application.Run(new MainForm()); return 0; }
-        // command line: --game D --rpcs3 D --ffmpeg F --rad F --log F [--video] [--uninstall] [--elf F]
-        // with --video, a tool whose path is left out is downloaded (running the command accepts the RAD EULA)
+        // command line: --game D --rpcs3 D --ffmpeg F --log F [--video] [--uninstall] [--elf F]
+        // with --video and no --ffmpeg, ffmpeg is downloaded for the run
         var o = new Dictionary<string, string>(); for (int i = 0; i < a.Length; i++) { if (a[i] == "--video" || a[i] == "--uninstall") o[a[i]] = "1"; else o[a[i]] = a[++i]; }
         Func<string, string> G = k => o.ContainsKey(k) ? o[k] : null;
         var w = new StreamWriter(G("--log") ?? "patcher.log", false, new UTF8Encoding(false)) { AutoFlush = true }; Core.Log = w.WriteLine;
@@ -964,12 +775,12 @@ static class Program
             {
                 if (G("--uninstall") != null) { Core.Uninstall(null, G("--rpcs3")); return 0; }
                 if (G("--rpcs3") != null) Core.InstallRpcs3(G("--rpcs3"));
-                Action<string> video = null; if (G("--video") != null) video = d => Tools.With(G("--ffmpeg"), G("--rad"), (f, r) => Core.InstallVideo(d, f, r));
+                Action<string> video = null; if (G("--video") != null) video = d => Tools.With(G("--ffmpeg"), f => Core.InstallVideo(d, f));
                 Core.InstallIso(G("--game"), video, G("--eboot")); w.WriteLine("OK"); return 0;
             }
             var u = Core.UsrDir(G("--game"));
             if (G("--uninstall") != null) { Core.Uninstall(u, G("--rpcs3")); return 0; }
-            Core.InstallText(u); if (G("--rpcs3") != null) Core.InstallRpcs3(G("--rpcs3")); if (G("--video") != null) Tools.With(G("--ffmpeg"), G("--rad"), (f, r) => Core.InstallVideo(u, f, r)); Core.AddSplash(u);
+            Core.InstallText(u); if (G("--rpcs3") != null) Core.InstallRpcs3(G("--rpcs3")); if (G("--video") != null) Tools.With(G("--ffmpeg"), f => Core.InstallVideo(u, f)); Core.AddSplash(u);
             w.WriteLine("OK"); return 0;
         }
         catch (Exception x) { w.WriteLine("ERROR " + x); return 1; }

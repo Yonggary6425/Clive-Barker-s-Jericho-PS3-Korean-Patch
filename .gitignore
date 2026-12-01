@@ -1,6 +1,7 @@
 # build output
 build/
 *.exe
+!src/sctkosub.exe
 *.zip
 
 # game files must never be committed
